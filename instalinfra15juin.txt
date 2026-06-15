@@ -1,0 +1,2438 @@
+
+Arsitektur & Flow total:
+
+┌─────────────────────────────────────────────────────────────────────┐
+│                        WORKFLOW OVERVIEW                            │
+│                                                                     │
+│  Step 1: Terraform  ──→  Provision Azure VMs (Infra as Code)        │
+│  Step 2: Ansible    ──→  Install K8s Cluster (kubeadm)              │
+│  Step 3: Helm       ──→  Deploy Apps (PostgreSQL, Redis, etc)       │
+│  Step 4: SRE Stack  ──→  Monitoring, Logging, GitOps                │
+│                                                                     │
+│  ┌──────────┐   ┌──────────────┐   ┌─────────────────────────┐      │
+│  │ Terraform│──▶│   Ansible    │──▶│  Helm + ArgoCD          │      │
+│  │  (Azure) │   │  (kubeadm)   │   │  (Apps & SRE Tools)     │      │
+│  └──────────┘   └──────────────┘   └─────────────────────────┘      │
+│                                                                     │
+│  Azure VMs:                                                         │
+│  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐                  │
+│  │  Master-1   │  │  Worker-1   │  │  Worker-2   │                  │
+│  │ (Control)   │  │  (Compute)  │  │  (Compute)  │                  │
+│  │ 2vCPU/4GB   │  │ 4vCPU/8GB   │  │ 4vCPU/8GB   │                  │
+│  └─────────────┘  └─────────────┘  └─────────────┘                  │
+└─────────────────────────────────────────────────────────────────────┘
+
+📁 Project Structure:
+
+k8s-azure-project/
+├── terraform/
+│   ├── main.tf
+│   ├── variables.tf
+│   ├── outputs.tf
+│   ├── network.tf
+│   ├── vms.tf
+│   └── terraform.tfvars
+├── ansible/
+│   ├── inventory/
+│   │   └── hosts.ini            # (auto-generated dari terraform)
+│   ├── group_vars/
+│   │   ├── all.yml
+│   │   ├── masters.yml
+│   │   └── workers.yml
+│   ├── roles/
+│   │   ├── common/
+│   │   │   ├── tasks/
+│   │   │   │   └── main.yml
+│   │   │   ├── handlers/
+│   │   │   │   └── main.yml
+│   │   │   └── templates/
+│   │   │       ├── containerd-config.toml.j2
+│   │   │       ├── k8s-modules.conf.j2
+│   │   │       └── k8s-sysctl.conf.j2
+│   │   ├── master/
+│   │   │   ├── tasks/
+│   │   │   │   └── main.yml
+│   │   │   └── templates/
+│   │   │       └── kubeadm-config.yml.j2
+│   │   ├── worker/
+│   │   │   └── tasks/
+│   │   │       └── main.yml
+│   │   ├── cni/
+│   │   │   └── tasks/
+│   │   │       └── main.yml
+│   │   └── sre/
+│   │       └── tasks/
+│   │           └── main.yml
+│   ├── playbooks/
+│   │   ├── site.yml
+│   │   ├── cluster-install.yml
+│   │   ├── cluster-reset.yml
+│   │   └── sre-stack.yml
+│   └── ansible.cfg
+├── helm/
+│   ├── charts/
+│   │   └── postgresql/
+│   │       ├── Chart.yaml
+│   │       ├── values.yaml
+│   │       └── templates/
+│   │           ├── statefulset.yaml
+│   │           ├── service.yaml
+│   │           ├── configmap.yaml
+│   │           ├── secret.yaml
+│   │           └── pvc.yaml
+│   └── values/
+│       ├── prometheus-values.yaml
+│       ├── grafana-values.yaml
+│       ├── argocd-values.yaml
+│       └── loki-values.yaml
+├── argocd/
+│   └── applications/
+│       ├── postgresql.yaml
+│       ├── monitoring.yaml
+│       └── logging.yaml
+├── scripts/
+│   ├── setup.sh
+│   └── generate-inventory.sh
+├── Makefile
+└── README.md
+
+=============
+
+STEP 1: TERRAFORM — Provision Azure VMs :
+
+terraform {
+  required_version = ">= 1.5.0"
+
+  required_providers {
+    azurerm = {
+      source  = "hashicorp/azurerm"
+      version = "~> 3.80"
+    }
+    tls = {
+      source  = "hashicorp/tls"
+      version = "~> 4.0"
+    }
+  }
+
+  # Optional: remote backend
+  # backend "azurerm" {
+  #   resource_group_name  = "tfstate-rg"
+  #   storage_account_name = "tfstatek8s"
+  #   container_name       = "tfstate"
+  #   key                  = "k8s-cluster.tfstate"
+  # }
+}
+
+provider "azurerm" {
+  features {
+    virtual_machine {
+      delete_os_disk_on_deletion = true
+    }
+  }
+  # subscription_id = var.subscription_id  # atau pakai env: ARM_SUBSCRIPTION_ID
+}
+
+# ──────────────────────────────────────────────
+# Resource Group
+# ──────────────────────────────────────────────
+resource "azurerm_resource_group" "k8s" {
+  name     = "${var.prefix}-rg"
+  location = var.location
+
+  tags = var.common_tags
+}
+
+# ──────────────────────────────────────────────
+# SSH Key (auto-generate)
+# ──────────────────────────────────────────────
+resource "tls_private_key" "ssh" {
+  algorithm = "RSA"
+  rsa_bits  = 4096
+}
+
+resource "local_file" "ssh_private_key" {
+  content         = tls_private_key.ssh.private_key_pem
+  filename        = "${path.module}/../ssh-keys/id_rsa_k8s"
+  file_permission = "0600"
+}
+
+resource "local_file" "ssh_public_key" {
+  content  = tls_private_key.ssh.public_key_openssh
+  filename = "${path.module}/../ssh-keys/id_rsa_k8s.pub"
+}
+
+-------********-------
+
+STEP 1: TERRAFORM — Provision Azure VMs:
+
+terraform {
+  required_version = ">= 1.5.0"
+
+  required_providers {
+    azurerm = {
+      source  = "hashicorp/azurerm"
+      version = "~> 3.80"
+    }
+    tls = {
+      source  = "hashicorp/tls"
+      version = "~> 4.0"
+    }
+  }
+
+  # Optional: remote backend
+  # backend "azurerm" {
+  #   resource_group_name  = "tfstate-rg"
+  #   storage_account_name = "tfstatek8s"
+  #   container_name       = "tfstate"
+  #   key                  = "k8s-cluster.tfstate"
+  # }
+}
+
+provider "azurerm" {
+  features {
+    virtual_machine {
+      delete_os_disk_on_deletion = true
+    }
+  }
+  # subscription_id = var.subscription_id  # atau pakai env: ARM_SUBSCRIPTION_ID
+}
+
+# ──────────────────────────────────────────────
+# Resource Group
+# ──────────────────────────────────────────────
+resource "azurerm_resource_group" "k8s" {
+  name     = "${var.prefix}-rg"
+  location = var.location
+
+  tags = var.common_tags
+}
+
+# ──────────────────────────────────────────────
+# SSH Key (auto-generate)
+# ──────────────────────────────────────────────
+resource "tls_private_key" "ssh" {
+  algorithm = "RSA"
+  rsa_bits  = 4096
+}
+
+resource "local_file" "ssh_private_key" {
+  content         = tls_private_key.ssh.private_key_pem
+  filename        = "${path.module}/../ssh-keys/id_rsa_k8s"
+  file_permission = "0600"
+}
+
+resource "local_file" "ssh_public_key" {
+  content  = tls_private_key.ssh.public_key_openssh
+  filename = "${path.module}/../ssh-keys/id_rsa_k8s.pub"
+}
+
+----**---
+
+terraform/variables.tf :
+
+variable "prefix" {
+  description = "Prefix untuk semua resource"
+  type        = string
+  default     = "k8s-prod"
+}
+
+variable "location" {
+  description = "Azure region"
+  type        = string
+  default     = "southeastasia"  # Singapore, dekat Indonesia
+}
+
+variable "admin_username" {
+  description = "Username SSH untuk VM"
+  type        = string
+  default     = "k8sadmin"
+}
+
+variable "master_count" {
+  description = "Jumlah master node"
+  type        = number
+  default     = 1  # 3 untuk HA
+}
+
+variable "worker_count" {
+  description = "Jumlah worker node"
+  type        = number
+  default     = 2
+}
+
+variable "master_vm_size" {
+  description = "VM size untuk master"
+  type        = string
+  default     = "Standard_B2ms"  # 2 vCPU, 8GB RAM
+}
+
+variable "worker_vm_size" {
+  description = "VM size untuk worker"
+  type        = string
+  default     = "Standard_B2ms"  # 2 vCPU, 8GB RAM
+}
+
+variable "os_disk_size_gb" {
+  description = "OS disk size"
+  type        = number
+  default     = 50
+}
+
+variable "k8s_version" {
+  description = "Kubernetes version"
+  type        = string
+  default     = "1.31"
+}
+
+variable "pod_cidr" {
+  description = "CIDR untuk pod network"
+  type        = string
+  default     = "10.244.0.0/16"
+}
+
+variable "service_cidr" {
+  description = "CIDR untuk service network"
+  type        = string
+  default     = "10.96.0.0/12"
+}
+
+variable "common_tags" {
+  type = map(string)
+  default = {
+    Environment = "production"
+    ManagedBy   = "terraform"
+    Project     = "k8s-cluster"
+  }
+}
+
+variable "allowed_ssh_ips" {
+  description = "IP yang boleh SSH (restrict ini!)"
+  type        = list(string)
+  default     = ["0.0.0.0/0"]  # GANTI dengan IP kamu!
+}
+
+----**---
+
+terraform/network.tf :
+
+# ──────────────────────────────────────────────
+# Virtual Network
+# ──────────────────────────────────────────────
+resource "azurerm_virtual_network" "k8s" {
+  name                = "${var.prefix}-vnet"
+  address_space       = ["10.0.0.0/16"]
+  location            = azurerm_resource_group.k8s.location
+  resource_group_name = azurerm_resource_group.k8s.name
+  tags                = var.common_tags
+}
+
+# Subnet untuk master
+resource "azurerm_subnet" "master" {
+  name                 = "${var.prefix}-master-subnet"
+  resource_group_name  = azurerm_resource_group.k8s.name
+  virtual_network_name = azurerm_virtual_network.k8s.name
+  address_prefixes     = ["10.0.1.0/24"]
+}
+
+# Subnet untuk worker
+resource "azurerm_subnet" "worker" {
+  name                 = "${var.prefix}-worker-subnet"
+  resource_group_name  = azurerm_resource_group.k8s.name
+  virtual_network_name = azurerm_virtual_network.k8s.name
+  address_prefixes     = ["10.0.2.0/24"]
+}
+
+# ──────────────────────────────────────────────
+# Network Security Group (NSG)
+# ──────────────────────────────────────────────
+resource "azurerm_network_security_group" "master" {
+  name                = "${var.prefix}-master-nsg"
+  location            = azurerm_resource_group.k8s.location
+  resource_group_name = azurerm_resource_group.k8s.name
+
+  # SSH
+  security_rule {
+    name                       = "SSH"
+    priority                   = 1001
+    direction                  = "Inbound"
+    access                     = "Allow"
+    protocol                   = "Tcp"
+    source_port_range          = "*"
+    destination_port_range     = "22"
+    source_address_prefixes    = var.allowed_ssh_ips
+    destination_address_prefix = "*"
+  }
+
+  # Kubernetes API Server
+  security_rule {
+    name                       = "K8sAPI"
+    priority                   = 1002
+    direction                  = "Inbound"
+    access                     = "Allow"
+    protocol                   = "Tcp"
+    source_port_range          = "*"
+    destination_port_range     = "6443"
+    source_address_prefix      = "*"
+    destination_address_prefix = "*"
+  }
+
+  # etcd
+  security_rule {
+    name                       = "etcd"
+    priority                   = 1003
+    direction                  = "Inbound"
+    access                     = "Allow"
+    protocol                   = "Tcp"
+    source_port_range          = "*"
+    destination_port_range     = "2379-2380"
+    source_address_prefix      = "10.0.0.0/16"
+    destination_address_prefix = "*"
+  }
+
+  # Kubelet API
+  security_rule {
+    name                       = "KubeletAPI"
+    priority                   = 1004
+    direction                  = "Inbound"
+    access                     = "Allow"
+    protocol                   = "Tcp"
+    source_port_range          = "*"
+    destination_port_range     = "10250-10259"
+    source_address_prefix      = "10.0.0.0/16"
+    destination_address_prefix = "*"
+  }
+
+  # NodePort range
+  security_rule {
+    name                       = "NodePort"
+    priority                   = 1005
+    direction                  = "Inbound"
+    access                     = "Allow"
+    protocol                   = "Tcp"
+    source_port_range          = "*"
+    destination_port_range     = "30000-32767"
+    source_address_prefix      = "*"
+    destination_address_prefix = "*"
+  }
+
+  # Cilium/CNI - VXLAN
+  security_rule {
+    name                       = "VXLAN"
+    priority                   = 1006
+    direction                  = "Inbound"
+    access                     = "Allow"
+    protocol                   = "Udp"
+    source_port_range          = "*"
+    destination_port_range     = "8472"
+    source_address_prefix      = "10.0.0.0/16"
+    destination_address_prefix = "*"
+  }
+
+  # Cilium health check
+  security_rule {
+    name                       = "CiliumHealth"
+    priority                   = 1007
+    direction                  = "Inbound"
+    access                     = "Allow"
+    protocol                   = "Tcp"
+    source_port_range          = "*"
+    destination_port_range     = "4240"
+    source_address_prefix      = "10.0.0.0/16"
+    destination_address_prefix = "*"
+  }
+
+  tags = var.common_tags
+}
+
+resource "azurerm_network_security_group" "worker" {
+  name                = "${var.prefix}-worker-nsg"
+  location            = azurerm_resource_group.k8s.location
+  resource_group_name = azurerm_resource_group.k8s.name
+
+  security_rule {
+    name                       = "SSH"
+    priority                   = 1001
+    direction                  = "Inbound"
+    access                     = "Allow"
+    protocol                   = "Tcp"
+    source_port_range          = "*"
+    destination_port_range     = "22"
+    source_address_prefixes    = var.allowed_ssh_ips
+    destination_address_prefix = "*"
+  }
+
+  security_rule {
+    name                       = "KubeletAPI"
+    priority                   = 1002
+    direction                  = "Inbound"
+    access                     = "Allow"
+    protocol                   = "Tcp"
+    source_port_range          = "*"
+    destination_port_range     = "10250"
+    source_address_prefix      = "10.0.0.0/16"
+    destination_address_prefix = "*"
+  }
+
+  security_rule {
+    name                       = "NodePort"
+    priority                   = 1003
+    direction                  = "Inbound"
+    access                     = "Allow"
+    protocol                   = "Tcp"
+    source_port_range          = "*"
+    destination_port_range     = "30000-32767"
+    source_address_prefix      = "*"
+    destination_address_prefix = "*"
+  }
+
+  security_rule {
+    name                       = "VXLAN"
+    priority                   = 1004
+    direction                  = "Inbound"
+    access                     = "Allow"
+    protocol                   = "Udp"
+    source_port_range          = "*"
+    destination_port_range     = "8472"
+    source_address_prefix      = "10.0.0.0/16"
+    destination_address_prefix = "*"
+  }
+
+  security_rule {
+    name                       = "CiliumHealth"
+    priority                   = 1005
+    direction                  = "Inbound"
+    access                     = "Allow"
+    protocol                   = "Tcp"
+    source_port_range          = "*"
+    destination_port_range     = "4240"
+    source_address_prefix      = "10.0.0.0/16"
+    destination_address_prefix = "*"
+  }
+
+  tags = var.common_tags
+}
+
+# Associate NSG ke Subnet
+resource "azurerm_subnet_network_security_group_association" "master" {
+  subnet_id                 = azurerm_subnet.master.id
+  network_security_group_id = azurerm_network_security_group.master.id
+}
+
+resource "azurerm_subnet_network_security_group_association" "worker" {
+  subnet_id                 = azurerm_subnet.worker.id
+  network_security_group_id = azurerm_network_security_group.worker.id
+}
+
+---****---
+
+terraform/vms.tf :
+
+# ──────────────────────────────────────────────
+# MASTER NODES
+# ──────────────────────────────────────────────
+resource "azurerm_public_ip" "master" {
+  count               = var.master_count
+  name                = "${var.prefix}-master-${count.index}-pip"
+  location            = azurerm_resource_group.k8s.location
+  resource_group_name = azurerm_resource_group.k8s.name
+  allocation_method   = "Static"
+  sku                 = "Standard"
+  tags                = var.common_tags
+}
+
+resource "azurerm_network_interface" "master" {
+  count               = var.master_count
+  name                = "${var.prefix}-master-${count.index}-nic"
+  location            = azurerm_resource_group.k8s.location
+  resource_group_name = azurerm_resource_group.k8s.name
+
+  ip_configuration {
+    name                          = "internal"
+    subnet_id                     = azurerm_subnet.master.id
+    private_ip_address_allocation = "Dynamic"
+    public_ip_address_id          = azurerm_public_ip.master[count.index].id
+  }
+
+  tags = var.common_tags
+}
+
+resource "azurerm_linux_virtual_machine" "master" {
+  count               = var.master_count
+  name                = "${var.prefix}-master-${count.index}"
+  location            = azurerm_resource_group.k8s.location
+  resource_group_name = azurerm_resource_group.k8s.name
+  size                = var.master_vm_size
+  admin_username      = var.admin_username
+
+  network_interface_ids = [
+    azurerm_network_interface.master[count.index].id
+  ]
+
+  admin_ssh_key {
+    username   = var.admin_username
+    public_key = tls_private_key.ssh.public_key_openssh
+  }
+
+  os_disk {
+    caching              = "ReadWrite"
+    storage_account_type = "Premium_LRS"
+    disk_size_gb         = var.os_disk_size_gb
+  }
+
+  source_image_reference {
+    publisher = "Canonical"
+    offer     = "0001-com-ubuntu-server-jammy"
+    sku       = "22_04-lts-gen2"
+    version   = "latest"
+  }
+
+  tags = merge(var.common_tags, {
+    Role = "master"
+  })
+}
+
+# ──────────────────────────────────────────────
+# WORKER NODES
+# ──────────────────────────────────────────────
+resource "azurerm_public_ip" "worker" {
+  count               = var.worker_count
+  name                = "${var.prefix}-worker-${count.index}-pip"
+  location            = azurerm_resource_group.k8s.location
+  resource_group_name = azurerm_resource_group.k8s.name
+  allocation_method   = "Static"
+  sku                 = "Standard"
+  tags                = var.common_tags
+}
+
+resource "azurerm_network_interface" "worker" {
+  count               = var.worker_count
+  name                = "${var.prefix}-worker-${count.index}-nic"
+  location            = azurerm_resource_group.k8s.location
+  resource_group_name = azurerm_resource_group.k8s.name
+
+  ip_configuration {
+    name                          = "internal"
+    subnet_id                     = azurerm_subnet.worker.id
+    private_ip_address_allocation = "Dynamic"
+    public_ip_address_id          = azurerm_public_ip.worker[count.index].id
+  }
+
+  tags = var.common_tags
+}
+
+resource "azurerm_linux_virtual_machine" "worker" {
+  count               = var.worker_count
+  name                = "${var.prefix}-worker-${count.index}"
+  location            = azurerm_resource_group.k8s.location
+  resource_group_name = azurerm_resource_group.k8s.name
+  size                = var.worker_vm_size
+  admin_username      = var.admin_username
+
+  network_interface_ids = [
+    azurerm_network_interface.worker[count.index].id
+  ]
+
+  admin_ssh_key {
+    username   = var.admin_username
+    public_key = tls_private_key.ssh.public_key_openssh
+  }
+
+  os_disk {
+    caching              = "ReadWrite"
+    storage_account_type = "Premium_LRS"
+    disk_size_gb         = var.os_disk_size_gb
+  }
+
+  source_image_reference {
+    publisher = "Canonical"
+    offer     = "0001-com-ubuntu-server-jammy"
+    sku       = "22_04-lts-gen2"
+    version   = "latest"
+  }
+
+  tags = merge(var.common_tags, {
+    Role = "worker"
+  })
+}
+
+--**--
+
+terraform/outputs.tf :
+
+output "master_public_ips" {
+  value = azurerm_public_ip.master[*].ip_address
+}
+
+output "master_private_ips" {
+  value = azurerm_network_interface.master[*].private_ip_address
+}
+
+output "worker_public_ips" {
+  value = azurerm_public_ip.worker[*].ip_address
+}
+
+output "worker_private_ips" {
+  value = azurerm_network_interface.worker[*].private_ip_address
+}
+
+output "ssh_private_key_path" {
+  value = local_file.ssh_private_key.filename
+}
+
+# ──────────────────────────────────────────────
+# Auto-generate Ansible Inventory
+# ──────────────────────────────────────────────
+resource "local_file" "ansible_inventory" {
+  content = templatefile("${path.module}/templates/inventory.tpl", {
+    master_public_ips  = azurerm_public_ip.master[*].ip_address
+    master_private_ips = azurerm_network_interface.master[*].private_ip_address
+    worker_public_ips  = azurerm_public_ip.worker[*].ip_address
+    worker_private_ips = azurerm_network_interface.worker[*].private_ip_address
+    admin_username     = var.admin_username
+    ssh_key_path       = abspath(local_file.ssh_private_key.filename)
+  })
+  filename = "${path.module}/../ansible/inventory/hosts.ini"
+}
+
+--***--
+
+terraform/templates/inventory.tpl :
+
+# Auto-generated by Terraform - DO NOT EDIT MANUALLY
+
+[masters]
+%{ for i, ip in master_public_ips ~}
+master-${i} ansible_host=${ip} private_ip=${master_private_ips[i]}
+%{ endfor ~}
+
+[workers]
+%{ for i, ip in worker_public_ips ~}
+worker-${i} ansible_host=${ip} private_ip=${worker_private_ips[i]}
+%{ endfor ~}
+
+[k8s_cluster:children]
+masters
+workers
+
+[k8s_cluster:vars]
+ansible_user=${admin_username}
+ansible_ssh_private_key_file=${ssh_key_path}
+ansible_ssh_common_args='-o StrictHostKeyChecking=no'
+
+--**--
+
+terraform/terraform.tfvars:
+
+prefix         = "k8s-prod"
+location       = "southeastasia"
+admin_username = "k8sadmin"
+master_count   = 1
+worker_count   = 2
+master_vm_size = "Standard_B2ms"
+worker_vm_size = "Standard_B2ms"
+os_disk_size_gb = 50
+k8s_version    = "1.31"
+allowed_ssh_ips = ["YOUR_PUBLIC_IP/32"]  # GANTI!
+
+common_tags = {
+  Environment = "production"
+  ManagedBy   = "terraform"
+  Project     = "k8s-cluster"
+  Team        = "platform-engineering"
+}
+
+--**--
+
+STEP 2: ANSIBLE — Install Kubernetes Cluster
+
+ansible/ansible.cfg :
+
+[defaults]
+inventory = inventory/hosts.ini
+roles_path = roles
+host_key_checking = False
+timeout = 30
+forks = 10
+stdout_callback = yaml
+callbacks_enabled = timer, profile_tasks
+gathering = smart
+fact_caching = jsonfile
+fact_caching_connection = /tmp/ansible_facts_cache
+fact_caching_timeout = 3600
+
+[privilege_escalation]
+become = True
+become_method = sudo
+become_user = root
+become_ask_pass = False
+
+[ssh_connection]
+pipelining = True
+ssh_args = -o ControlMaster=auto -o ControlPersist=60s -o ForwardAgent=yes
+
+--**--
+
+ansible/group_vars/all.yml :
+
+---
+# ═══════════════════════════════════════════════
+# KUBERNETES CLUSTER CONFIGURATION
+# ═══════════════════════════════════════════════
+
+# Kubernetes Version
+k8s_version: "1.31"
+k8s_version_full: "1.31.0"  # versi exact
+
+# Container Runtime
+container_runtime: "containerd"
+containerd_version: "1.7.*"
+
+# Network
+pod_network_cidr: "10.244.0.0/16"
+service_cidr: "10.96.0.0/12"
+cluster_dns: "10.96.0.10"
+
+# CNI Plugin (cilium = modern, calico = proven)
+cni_plugin: "cilium"
+cilium_version: "1.16.0"
+
+# Cluster Name
+cluster_name: "k8s-azure-prod"
+
+# Timezone
+timezone: "Asia/Jakarta"
+
+# Helm Version
+helm_version: "3.15.0"
+
+# Disable swap
+disable_swap: true
+
+# Kernel modules yang dibutuhkan K8s
+k8s_kernel_modules:
+  - overlay
+  - br_netfilter
+
+# Sysctl params yang dibutuhkan K8s
+k8s_sysctl_params:
+  net.bridge.bridge-nf-call-iptables: 1
+  net.bridge.bridge-nf-call-ip6tables: 1
+  net.ipv4.ip_forward: 1
+  net.ipv4.conf.all.forwarding: 1
+  vm.max_map_count: 262144  # untuk Elasticsearch nanti
+
+# APT repository
+k8s_apt_key_url: "https://pkgs.k8s.io/core:/stable:/v{{ k8s_version }}/deb/Release.key"
+k8s_apt_repo: "https://pkgs.k8s.io/core:/stable:/v{{ k8s_version }}/deb/"
+
+--**--
+
+---
+# ═══════════════════════════════════════════════
+# KUBERNETES CLUSTER CONFIGURATION
+# ═══════════════════════════════════════════════
+
+# Kubernetes Version
+k8s_version: "1.31"
+k8s_version_full: "1.31.0"  # versi exact
+
+# Container Runtime
+container_runtime: "containerd"
+containerd_version: "1.7.*"
+
+# Network
+pod_network_cidr: "10.244.0.0/16"
+service_cidr: "10.96.0.0/12"
+cluster_dns: "10.96.0.10"
+
+# CNI Plugin (cilium = modern, calico = proven)
+cni_plugin: "cilium"
+cilium_version: "1.16.0"
+
+# Cluster Name
+cluster_name: "k8s-azure-prod"
+
+# Timezone
+timezone: "Asia/Jakarta"
+
+# Helm Version
+helm_version: "3.15.0"
+
+# Disable swap
+disable_swap: true
+
+# Kernel modules yang dibutuhkan K8s
+k8s_kernel_modules:
+  - overlay
+  - br_netfilter
+
+# Sysctl params yang dibutuhkan K8s
+k8s_sysctl_params:
+  net.bridge.bridge-nf-call-iptables: 1
+  net.bridge.bridge-nf-call-ip6tables: 1
+  net.ipv4.ip_forward: 1
+  net.ipv4.conf.all.forwarding: 1
+  vm.max_map_count: 262144  # untuk Elasticsearch nanti
+
+# APT repository
+k8s_apt_key_url: "https://pkgs.k8s.io/core:/stable:/v{{ k8s_version }}/deb/Release.key"
+k8s_apt_repo: "https://pkgs.k8s.io/core:/stable:/v{{ k8s_version }}/deb/"
+
+--**--
+
+ansible/group_vars/masters.yml :
+
+---
+node_role: master
+
+--**--
+
+ansible/group_vars/workers.yml
+
+---
+node_role: worker
+
+--**--
+
+Role: common — Persiapan Semua Node
+ansible/roles/common/tasks/main.yml
+
+---
+# ═══════════════════════════════════════════════
+# ROLE: common
+# Persiapan dasar untuk SEMUA node (master + worker)
+# ═══════════════════════════════════════════════
+
+- name: Set timezone
+  timezone:
+    name: "{{ timezone }}"
+
+- name: Update apt cache
+  apt:
+    update_cache: yes
+    cache_valid_time: 3600
+
+- name: Install essential packages
+  apt:
+    name:
+      - apt-transport-https
+      - ca-certificates
+      - curl
+      - gnupg
+      - lsb-release
+      - software-properties-common
+      - jq
+      - htop
+      - iotop
+      - net-tools
+      - ipvsadm
+      - socat
+      - conntrack
+      - bash-completion
+      - vim
+      - wget
+      - unzip
+      - nfs-common
+      - open-iscsi  # untuk storage (longhorn etc)
+    state: present
+
+- name: Disable swap (runtime)
+  command: swapoff -a
+  when: disable_swap
+
+- name: Disable swap (persistent - comment out fstab)
+  replace:
+    path: /etc/fstab
+    regexp: '^([^#].*\sswap\s.*)$'
+    replace: '# \1'
+  when: disable_swap
+
+- name: Load kernel modules
+  modprobe:
+    name: "{{ item }}"
+    state: present
+  loop: "{{ k8s_kernel_modules }}"
+
+- name: Persist kernel modules
+  template:
+    src: k8s-modules.conf.j2
+    dest: /etc/modules-load.d/k8s.conf
+    owner: root
+    group: root
+    mode: '0644'
+
+- name: Set sysctl params
+  template:
+    src: k8s-sysctl.conf.j2
+    dest: /etc/sysctl.d/k8s.conf
+    owner: root
+    group: root
+    mode: '0644'
+  notify: reload sysctl
+
+- name: Apply sysctl params now
+  command: sysctl --system
+
+# ──────────────────────────────────────────────
+# Install containerd
+# ──────────────────────────────────────────────
+- name: Add Docker GPG key (for containerd repo)
+  apt_key:
+    url: https://download.docker.com/linux/ubuntu/gpg
+    state: present
+
+- name: Add Docker repo (for containerd)
+  apt_repository:
+    repo: "deb [arch=amd64] https://download.docker.com/linux/ubuntu {{ ansible_distribution_release }} stable"
+    state: present
+    filename: docker
+
+- name: Install containerd
+  apt:
+    name: "containerd.io"
+    state: present
+    update_cache: yes
+
+- name: Create containerd config directory
+  file:
+    path: /etc/containerd
+    state: directory
+    mode: '0755'
+
+- name: Generate default containerd config
+  shell: containerd config default > /etc/containerd/config.toml
+  args:
+    creates: /etc/containerd/config.toml.default
+
+- name: Configure containerd to use systemd cgroup
+  template:
+    src: containerd-config.toml.j2
+    dest: /etc/containerd/config.toml
+    owner: root
+    group: root
+    mode: '0644'
+  notify: restart containerd
+
+- name: Enable and start containerd
+  systemd:
+    name: containerd
+    state: started
+    enabled: yes
+    daemon_reload: yes
+
+# ──────────────────────────────────────────────
+# Install kubeadm, kubelet, kubectl
+# ──────────────────────────────────────────────
+- name: Create keyrings directory
+  file:
+    path: /etc/apt/keyrings
+    state: directory
+    mode: '0755'
+
+- name: Download Kubernetes apt key
+  shell: |
+    curl -fsSL {{ k8s_apt_key_url }} | gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg --yes
+  args:
+    creates: /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+
+- name: Add Kubernetes apt repository
+  apt_repository:
+    repo: "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] {{ k8s_apt_repo }} /"
+    state: present
+    filename: kubernetes
+
+- name: Install kubelet, kubeadm, kubectl
+  apt:
+    name:
+      - "kubelet"
+      - "kubeadm"
+      - "kubectl"
+    state: present
+    update_cache: yes
+
+- name: Hold kubernetes packages (prevent auto-upgrade)
+  dpkg_selections:
+    name: "{{ item }}"
+    selection: hold
+  loop:
+    - kubelet
+    - kubeadm
+    - kubectl
+
+- name: Enable kubelet
+  systemd:
+    name: kubelet
+    enabled: yes
+    state: started
+
+# ──────────────────────────────────────────────
+# Enable kubectl bash completion
+# ──────────────────────────────────────────────
+- name: Enable kubectl bash completion
+  shell: kubectl completion bash > /etc/bash_completion.d/kubectl
+  args:
+    creates: /etc/bash_completion.d/kubectl
+  ignore_errors: yes
+
+--**--
+
+ansible/roles/common/templates/k8s-modules.conf.j2 :
+
+# Kubernetes required kernel modules
+{% for module in k8s_kernel_modules %}
+{{ module }}
+{% endfor %}
+
+--**--
+
+ansible/roles/common/templates/k8s-sysctl.conf.j2 :
+
+# Kubernetes required sysctl params
+{% for key, value in k8s_sysctl_params.items() %}
+{{ key }} = {{ value }}
+{% endfor %}
+
+--**--
+
+ansible/roles/common/templates/containerd-config.toml.j2 :
+
+version = 2
+
+[plugins]
+  [plugins."io.containerd.grpc.v1.cri"]
+    sandbox_image = "registry.k8s.io/pause:3.10"
+    [plugins."io.containerd.grpc.v1.cri".containerd]
+      [plugins."io.containerd.grpc.v1.cri".containerd.runtimes]
+        [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc]
+          runtime_type = "io.containerd.runc.v2"
+          [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc.options]
+            SystemdCgroup = true
+    [plugins."io.containerd.grpc.v1.cri".cni]
+      bin_dir = "/opt/cni/bin"
+      conf_dir = "/etc/cni/net.d"
+
+--**--
+
+=====
+
+Role: master — Init Control Plane
+ansible/roles/master/tasks/main.yml
+
+---
+# ═══════════════════════════════════════════════
+# ROLE: master
+# Initialize Kubernetes Control Plane
+# ═══════════════════════════════════════════════
+
+- name: Check if cluster is already initialized
+  stat:
+    path: /etc/kubernetes/admin.conf
+  register: k8s_admin_conf
+
+- name: Create kubeadm config
+  template:
+    src: kubeadm-config.yml.j2
+    dest: /tmp/kubeadm-config.yml
+    mode: '0644'
+  when: not k8s_admin_conf.stat.exists
+
+- name: Initialize Kubernetes cluster
+  command: >
+    kubeadm init
+    --config /tmp/kubeadm-config.yml
+    --upload-certs
+  register: kubeadm_init
+  when: not k8s_admin_conf.stat.exists
+
+- name: Print kubeadm init output
+  debug:
+    var: kubeadm_init.stdout_lines
+  when: kubeadm_init is changed
+
+# ──────────────────────────────────────────────
+# Setup kubeconfig untuk user
+# ──────────────────────────────────────────────
+- name: Create .kube directory for admin user
+  file:
+    path: "/home/{{ ansible_user }}/.kube"
+    state: directory
+    owner: "{{ ansible_user }}"
+    group: "{{ ansible_user }}"
+    mode: '0755'
+
+- name: Copy admin.conf to user kubeconfig
+  copy:
+    src: /etc/kubernetes/admin.conf
+    dest: "/home/{{ ansible_user }}/.kube/config"
+    remote_src: yes
+    owner: "{{ ansible_user }}"
+    group: "{{ ansible_user }}"
+    mode: '0600'
+
+# ──────────────────────────────────────────────
+# Fetch kubeconfig ke local machine
+# ──────────────────────────────────────────────
+- name: Fetch kubeconfig to local machine
+  fetch:
+    src: /etc/kubernetes/admin.conf
+    dest: "{{ playbook_dir }}/../kubeconfig/admin.conf"
+    flat: yes
+
+- name: Update kubeconfig with public IP
+  delegate_to: localhost
+  become: no
+  replace:
+    path: "{{ playbook_dir }}/../kubeconfig/admin.conf"
+    regexp: 'server: https://[^:]+:6443'
+    replace: "server: https://{{ ansible_host }}:6443"
+
+# ──────────────────────────────────────────────
+# Generate join command untuk worker
+# ──────────────────────────────────────────────
+- name: Generate join command
+  command: kubeadm token create --print-join-command
+  register: join_command_raw
+  changed_when: false
+
+- name: Set join command fact
+  set_fact:
+    join_command: "{{ join_command_raw.stdout }}"
+
+# ──────────────────────────────────────────────
+# Install Helm
+# ──────────────────────────────────────────────
+- name: Download Helm installer
+  get_url:
+    url: https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3
+    dest: /tmp/get_helm.sh
+    mode: '0700'
+
+- name: Install Helm
+  command: /tmp/get_helm.sh
+  args:
+    creates: /usr/local/bin/helm
+  environment:
+    DESIRED_VERSION: "v{{ helm_version }}"
+
+--**--
+
+ansible/roles/master/templates/kubeadm-config.yml.j2 :
+
+---
+apiVersion: kubeadm.k8s.io/v1beta3
+kind: InitConfiguration
+localAPIEndpoint:
+  advertiseAddress: "{{ hostvars[inventory_hostname]['private_ip'] }}"
+  bindPort: 6443
+nodeRegistration:
+  criSocket: "unix:///var/run/containerd/containerd.sock"
+  name: "{{ inventory_hostname }}"
+  taints:
+    - key: "node-role.kubernetes.io/control-plane"
+      effect: "NoSchedule"
+---
+apiVersion: kubeadm.k8s.io/v1beta3
+kind: ClusterConfiguration
+clusterName: "{{ cluster_name }}"
+kubernetesVersion: "v{{ k8s_version_full }}"
+networking:
+  podSubnet: "{{ pod_network_cidr }}"
+  serviceSubnet: "{{ service_cidr }}"
+  dnsDomain: "cluster.local"
+controlPlaneEndpoint: "{{ hostvars[inventory_hostname]['private_ip'] }}:6443"
+apiServer:
+  certSANs:
+    - "{{ hostvars[inventory_hostname]['private_ip'] }}"
+    - "{{ ansible_host }}"  # public IP
+    - "127.0.0.1"
+    - "localhost"
+  extraArgs:
+    authorization-mode: "Node,RBAC"
+    enable-admission-plugins: "NamespaceLifecycle,LimitRanger,ServiceAccount,DefaultStorageClass,DefaultTolerationSeconds,NodeRestriction,MutatingAdmissionWebhook,ValidatingAdmissionWebhook,ResourceQuota"
+controllerManager:
+  extraArgs:
+    bind-address: "0.0.0.0"
+    terminated-pod-gc-threshold: "100"
+scheduler:
+  extraArgs:
+    bind-address: "0.0.0.0"
+etcd:
+  local:
+    extraArgs:
+      listen-metrics-urls: "http://0.0.0.0:2381"
+---
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+cgroupDriver: systemd
+containerRuntimeEndpoint: "unix:///var/run/containerd/containerd.sock"
+maxPods: 110
+serializeImagePulls: false
+evictionHard:
+  memory.available: "100Mi"
+  nodefs.available: "10%"
+  imagefs.available: "15%"
+
+--**--
+
+=======
+
+Role: worker — Join Worker Nodes
+ansible/roles/worker/tasks/main.yml
+
+---
+# ═══════════════════════════════════════════════
+# ROLE: worker
+# Join worker nodes ke cluster
+# ═══════════════════════════════════════════════
+
+- name: Check if node already joined
+  stat:
+    path: /etc/kubernetes/kubelet.conf
+  register: kubelet_conf
+
+- name: Join cluster
+  command: "{{ hostvars[groups['masters'][0]]['join_command'] }}"
+  when: not kubelet_conf.stat.exists
+  register: join_result
+
+- name: Print join result
+  debug:
+    var: join_result.stdout_lines
+  when: join_result is changed
+
+=====
+
+Role: cni — Install Cilium CNI
+ansible/roles/cni/tasks/main.yml :
+
+---
+# ═══════════════════════════════════════════════
+# ROLE: cni
+# Install Cilium CNI (modern eBPF-based networking)
+# ═══════════════════════════════════════════════
+
+- name: Install Cilium CLI
+  shell: |
+    CILIUM_CLI_VERSION=$(curl -s https://raw.githubusercontent.com/cilium/cilium-cli/main/stable.txt)
+    CLI_ARCH=amd64
+    curl -L --fail --remote-name-all \
+      https://github.com/cilium/cilium-cli/releases/download/${CILIUM_CLI_VERSION}/cilium-linux-${CLI_ARCH}.tar.gz
+    tar xzvf cilium-linux-${CLI_ARCH}.tar.gz -C /usr/local/bin
+    rm cilium-linux-${CLI_ARCH}.tar.gz
+  args:
+    creates: /usr/local/bin/cilium
+
+- name: Install Cilium CNI
+  become: no
+  command: >
+    cilium install
+    --version {{ cilium_version }}
+    --set ipam.operator.clusterPoolIPv4PodCIDRList={{ pod_network_cidr }}
+    --set hubble.enabled=true
+    --set hubble.relay.enabled=true
+    --set hubble.ui.enabled=true
+    --set prometheus.enabled=true
+    --set operator.prometheus.enabled=true
+  environment:
+    KUBECONFIG: "/home/{{ ansible_user }}/.kube/config"
+  register: cilium_install
+  changed_when: "'already installed' not in cilium_install.stderr"
+
+- name: Wait for Cilium to be ready
+  become: no
+  command: cilium status --wait
+  environment:
+    KUBECONFIG: "/home/{{ ansible_user }}/.kube/config"
+  retries: 10
+  delay: 30
+  register: cilium_status
+  until: cilium_status.rc == 0
+
+--**--
+
+=======
+
+Main Playbook
+ansible/playbooks/site.yml :
+
+---
+# ═══════════════════════════════════════════════
+# MAIN PLAYBOOK: Install K8s Cluster
+# Usage: ansible-playbook playbooks/site.yml
+# ═══════════════════════════════════════════════
+
+- name: "PHASE 1: Prepare all nodes"
+  hosts: k8s_cluster
+  become: yes
+  gather_facts: yes
+  roles:
+    - common
+  tags:
+    - common
+    - prepare
+
+- name: "PHASE 2: Initialize control plane"
+  hosts: masters
+  become: yes
+  gather_facts: yes
+  roles:
+    - master
+  tags:
+    - master
+    - controlplane
+
+- name: "PHASE 3: Join worker nodes"
+  hosts: workers
+  become: yes
+  gather_facts: yes
+  roles:
+    - worker
+  tags:
+    - worker
+    - join
+
+- name: "PHASE 4: Install CNI (Cilium)"
+  hosts: masters
+  become: yes
+  gather_facts: yes
+  roles:
+    - cni
+  tags:
+    - cni
+    - network
+
+- name: "PHASE 5: Label worker nodes"
+  hosts: masters
+  become: no
+  tasks:
+    - name: Label workers
+      command: "kubectl label node {{ item }} node-role.kubernetes.io/worker=worker --overwrite"
+      loop: "{{ groups['workers'] }}"
+      environment:
+        KUBECONFIG: "/home/{{ ansible_user }}/.kube/config"
+  tags:
+    - label
+
+- name: "PHASE 6: Verify cluster"
+  hosts: masters
+  become: no
+  tasks:
+    - name: Get cluster info
+      command: kubectl cluster-info
+      environment:
+        KUBECONFIG: "/home/{{ ansible_user }}/.kube/config"
+      register: cluster_info
+
+    - name: Get nodes
+      command: kubectl get nodes -o wide
+      environment:
+        KUBECONFIG: "/home/{{ ansible_user }}/.kube/config"
+      register: nodes_info
+
+    - name: Get pods -A
+      command: kubectl get pods -A
+      environment:
+        KUBECONFIG: "/home/{{ ansible_user }}/.kube/config"
+      register: pods_info
+
+    - name: Print cluster info
+      debug:
+        msg: |
+          ═══════════════════════════════════════
+          CLUSTER INFO:
+          {{ cluster_info.stdout }}
+
+          NODES:
+          {{ nodes_info.stdout }}
+
+          ALL PODS:
+          {{ pods_info.stdout }}
+          ═══════════════════════════════════════
+  tags:
+    - verify
+
+--**--
+
+ansible/playbooks/cluster-reset.yml :
+
+---
+# Reset cluster (jika perlu re-install)
+- name: "Reset Kubernetes cluster"
+  hosts: k8s_cluster
+  become: yes
+  tasks:
+    - name: Reset kubeadm
+      command: kubeadm reset -f
+      ignore_errors: yes
+
+    - name: Clean up CNI
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/cni/net.d
+        - /var/lib/cni
+        - /opt/cni/bin
+
+    - name: Clean up iptables
+      shell: |
+        iptables -F && iptables -t nat -F && iptables -t mangle -F && iptables -X
+      ignore_errors: yes
+
+    - name: Clean up kube directories
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/kubernetes
+        - /var/lib/kubelet
+        - /var/lib/etcd
+        - "/home/{{ ansible_user }}/.kube"
+
+    - name: Restart containerd
+      systemd:
+        name: containerd
+        state: restarted
+
+--**--
+
+=========
+
+STEP 3: HELM CHARTS — PostgreSQL Custom Chart :
+
+helm/charts/postgresql/Chart.yaml :
+
+apiVersion: v2
+name: postgresql
+description: Production-ready PostgreSQL on Kubernetes
+type: application
+version: 1.0.0
+appVersion: "16.3"
+keywords:
+  - postgresql
+  - database
+  - sql
+maintainers:
+  - name: Platform Team
+
+--**--
+
+helm/charts/postgresql/values.yaml :
+
+# ═══════════════════════════════════════════════
+# PostgreSQL Helm Chart Values
+# ═══════════════════════════════════════════════
+
+replicaCount: 1
+
+image:
+  repository: postgres
+  tag: "16.3-alpine"
+  pullPolicy: IfNotPresent
+
+nameOverride: ""
+fullnameOverride: ""
+
+# Database Configuration
+postgresql:
+  database: "appdb"
+  username: "appuser"
+  # password di-manage via secret
+  existingSecret: ""  # nama secret jika sudah ada
+  port: 5432
+  
+  # PostgreSQL tuning
+  config:
+    max_connections: "200"
+    shared_buffers: "256MB"
+    effective_cache_size: "768MB"
+    maintenance_work_mem: "128MB"
+    checkpoint_completion_target: "0.9"
+    wal_buffers: "16MB"
+    default_statistics_target: "100"
+    random_page_cost: "1.1"
+    effective_io_concurrency: "200"
+    work_mem: "4MB"
+    min_wal_size: "1GB"
+    max_wal_size: "4GB"
+    max_worker_processes: "4"
+    max_parallel_workers_per_gather: "2"
+    max_parallel_workers: "4"
+    max_parallel_maintenance_workers: "2"
+    log_timezone: "Asia/Jakarta"
+    timezone: "Asia/Jakarta"
+
+# Resources
+resources:
+  requests:
+    cpu: "250m"
+    memory: "512Mi"
+  limits:
+    cpu: "1000m"
+    memory: "1Gi"
+
+# Persistence
+persistence:
+  enabled: true
+  storageClass: ""  # default storage class
+  accessModes:
+    - ReadWriteOnce
+  size: 20Gi
+
+# Service
+service:
+  type: ClusterIP
+  port: 5432
+
+# Probes
+livenessProbe:
+  enabled: true
+  initialDelaySeconds: 30
+  periodSeconds: 10
+  timeoutSeconds: 5
+  failureThreshold: 6
+
+readinessProbe:
+  enabled: true
+  initialDelaySeconds: 5
+  periodSeconds: 10
+  timeoutSeconds: 5
+  failureThreshold: 6
+
+# Security Context
+securityContext:
+  runAsUser: 999
+  runAsGroup: 999
+  fsGroup: 999
+
+# Node selector
+nodeSelector: {}
+
+# Tolerations
+tolerations: []
+
+# Backup (optional)
+backup:
+  enabled: false
+  schedule: "0 2 * * *"  # 2 AM daily
+  retention: 7
+
+--**--
+
+helm/charts/postgresql/templates/secret.yaml :
+
+{{- if not .Values.postgresql.existingSecret }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "postgresql.fullname" . }}
+  labels:
+    {{- include "postgresql.labels" . | nindent 4 }}
+type: Opaque
+data:
+  POSTGRES_PASSWORD: {{ randAlphaNum 24 | b64enc | quote }}
+  POSTGRES_USER: {{ .Values.postgresql.username | b64enc | quote }}
+  POSTGRES_DB: {{ .Values.postgresql.database | b64enc | quote }}
+{{- end }}
+
+--**--
+
+helm/charts/postgresql/templates/configmap.yaml :
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "postgresql.fullname" . }}-config
+  labels:
+    {{- include "postgresql.labels" . | nindent 4 }}
+data:
+  postgresql.conf: |
+    listen_addresses = '*'
+    port = {{ .Values.postgresql.port }}
+    {{- range $key, $value := .Values.postgresql.config }}
+    {{ $key }} = '{{ $value }}'
+    {{- end }}
+  
+  pg_hba.conf: |
+    # TYPE  DATABASE        USER            ADDRESS                 METHOD
+    local   all             all                                     trust
+    host    all             all             127.0.0.1/32            scram-sha-256
+    host    all             all             0.0.0.0/0               scram-sha-256
+    host    replication     all             0.0.0.0/0               scram-sha-256
+
+--**--
+
+helm/charts/postgresql/templates/statefulset.yaml :
+
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "postgresql.fullname" . }}
+  labels:
+    {{- include "postgresql.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "postgresql.fullname" . }}-headless
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "postgresql.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "postgresql.selectorLabels" . | nindent 8 }}
+    spec:
+      securityContext:
+        runAsUser: {{ .Values.securityContext.runAsUser }}
+        runAsGroup: {{ .Values.securityContext.runAsGroup }}
+        fsGroup: {{ .Values.securityContext.fsGroup }}
+      containers:
+        - name: postgresql
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - containerPort: {{ .Values.postgresql.port }}
+              name: postgresql
+              protocol: TCP
+          envFrom:
+            - secretRef:
+                name: {{ .Values.postgresql.existingSecret | default (include "postgresql.fullname" .) }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+              subPath: pgdata
+            - name: config
+              mountPath: /etc/postgresql/postgresql.conf
+              subPath: postgresql.conf
+            - name: config
+              mountPath: /etc/postgresql/pg_hba.conf
+              subPath: pg_hba.conf
+          args:
+            - "-c"
+            - "config_file=/etc/postgresql/postgresql.conf"
+            - "-c"
+            - "hba_file=/etc/postgresql/pg_hba.conf"
+          {{- if .Values.livenessProbe.enabled }}
+          livenessProbe:
+            exec:
+              command:
+                - pg_isready
+                - -U
+                - {{ .Values.postgresql.username }}
+                - -d
+                - {{ .Values.postgresql.database }}
+            initialDelaySeconds: {{ .Values.livenessProbe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.livenessProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.livenessProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.livenessProbe.failureThreshold }}
+          {{- end }}
+          {{- if .Values.readinessProbe.enabled }}
+          readinessProbe:
+            exec:
+              command:
+                - pg_isready
+                - -U
+                - {{ .Values.postgresql.username }}
+                - -d
+                - {{ .Values.postgresql.database }}
+            initialDelaySeconds: {{ .Values.readinessProbe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.readinessProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.readinessProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.readinessProbe.failureThreshold }}
+          {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "postgresql.fullname" . }}-config
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  {{- if .Values.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes:
+          {{- toYaml .Values.persistence.accessModes | nindent 10 }}
+        {{- if .Values.persistence.storageClass }}
+        storageClassName: {{ .Values.persistence.storageClass }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size }}
+  {{- end }}
+
+--**--
+
+helm/charts/postgresql/templates/service.yaml :
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "postgresql.fullname" . }}
+  labels:
+    {{- include "postgresql.labels" . | nindent 4 }}
+spec:
+  type: {{ .Values.service.type }}
+  ports:
+    - port: {{ .Values.service.port }}
+      targetPort: postgresql
+      protocol: TCP
+      name: postgresql
+  selector:
+    {{- include "postgresql.selectorLabels" . | nindent 4 }}
+---
+# Headless service for StatefulSet
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "postgresql.fullname" . }}-headless
+  labels:
+    {{- include "postgresql.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  clusterIP: None
+  ports:
+    - port: {{ .Values.service.port }}
+      targetPort: postgresql
+      protocol: TCP
+      name: postgresql
+  selector:
+    {{- include "postgresql.selectorLabels" . | nindent 4 }}
+
+--**--
+
+helm/charts/postgresql/templates/_helpers.tpl :
+
+{{/*
+Full name
+*/}}
+{{- define "postgresql.fullname" -}}
+{{- if .Values.fullnameOverride }}
+{{- .Values.fullnameOverride | trunc 63 | trimSuffix "-" }}
+{{- else }}
+{{- $name := default .Chart.Name .Values.nameOverride }}
+{{- printf "%s" $name | trunc 63 | trimSuffix "-" }}
+{{- end }}
+{{- end }}
+
+{{/*
+Chart labels
+*/}}
+{{- define "postgresql.labels" -}}
+helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version }}
+{{ include "postgresql.selectorLabels" . }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+{{- end }}
+
+{{/*
+Selector labels
+*/}}
+{{- define "postgresql.selectorLabels" -}}
+app.kubernetes.io/name: {{ include "postgresql.fullname" . }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
+
+--**--
+
+==========
+
+
+STEP 4: SRE STACK — Monitoring, Logging, GitOps :
+
+ansible/playbooks/sre-stack.yml :
+
+---
+# ═══════════════════════════════════════════════
+# SRE STACK: Monitoring + Logging + GitOps
+# ═══════════════════════════════════════════════
+
+- name: "Install SRE Stack on K8s"
+  hosts: masters
+  become: no
+  environment:
+    KUBECONFIG: "/home/{{ ansible_user }}/.kube/config"
+
+  tasks:
+    # ──────────────────────────────────────────
+    # Add Helm Repos
+    # ──────────────────────────────────────────
+    - name: Add Helm repos
+      command: "helm repo add {{ item.name }} {{ item.url }}"
+      loop:
+        - { name: "prometheus-community", url: "https://prometheus-community.github.io/helm-charts" }
+        - { name: "grafana", url: "https://grafana.github.io/helm-charts" }
+        - { name: "argo", url: "https://argoproj.github.io/argo-helm" }
+        - { name: "ingress-nginx", url: "https://kubernetes.github.io/ingress-nginx" }
+        - { name: "cert-manager", url: "https://charts.jetstack.io" }
+        - { name: "metrics-server", url: "https://kubernetes-sigs.github.io/metrics-server" }
+      ignore_errors: yes
+
+    - name: Update Helm repos
+      command: helm repo update
+
+    # ──────────────────────────────────────────
+    # Metrics Server (untuk kubectl top, HPA)
+    # ──────────────────────────────────────────
+    - name: Create metrics-server namespace
+      command: kubectl create namespace kube-system
+      ignore_errors: yes
+
+    - name: Install metrics-server
+      command: >
+        helm upgrade --install metrics-server metrics-server/metrics-server
+        --namespace kube-system
+        --set args[0]="--kubelet-insecure-tls"
+        --wait
+
+    # ──────────────────────────────────────────
+    # Ingress NGINX
+    # ──────────────────────────────────────────
+    - name: Create ingress-nginx namespace
+      command: kubectl create namespace ingress-nginx
+      ignore_errors: yes
+
+    - name: Install ingress-nginx
+      command: >
+        helm upgrade --install ingress-nginx ingress-nginx/ingress-nginx
+        --namespace ingress-nginx
+        --set controller.service.type=NodePort
+        --set controller.service.nodePorts.http=30080
+        --set controller.service.nodePorts.https=30443
+        --set controller.metrics.enabled=true
+        --set controller.metrics.serviceMonitor.enabled=true
+        --wait --timeout 5m
+
+    # ──────────────────────────────────────────
+    # Prometheus + Grafana (kube-prometheus-stack)
+    # ──────────────────────────────────────────
+    - name: Create monitoring namespace
+      command: kubectl create namespace monitoring
+      ignore_errors: yes
+
+    - name: Copy prometheus values
+      copy:
+        src: "{{ playbook_dir }}/../../helm/values/prometheus-values.yaml"
+        dest: /tmp/prometheus-values.yaml
+
+    - name: Install kube-prometheus-stack
+      command: >
+        helm upgrade --install prometheus prometheus-community/kube-prometheus-stack
+        --namespace monitoring
+        --values /tmp/prometheus-values.yaml
+        --wait --timeout 10m
+
+    # ──────────────────────────────────────────
+    # Loki (Logging)
+    # ──────────────────────────────────────────
+    - name: Copy loki values
+      copy:
+        src: "{{ playbook_dir }}/../../helm/values/loki-values.yaml"
+        dest: /tmp/loki-values.yaml
+
+    - name: Install Loki Stack
+      command: >
+        helm upgrade --install loki grafana/loki-stack
+        --namespace monitoring
+        --values /tmp/loki-values.yaml
+        --wait --timeout 5m
+
+    # ──────────────────────────────────────────
+    # ArgoCD (GitOps)
+    # ──────────────────────────────────────────
+    - name: Create argocd namespace
+      command: kubectl create namespace argocd
+      ignore_errors: yes
+
+    - name: Copy argocd values
+      copy:
+        src: "{{ playbook_dir }}/../../helm/values/argocd-values.yaml"
+        dest: /tmp/argocd-values.yaml
+
+    - name: Install ArgoCD
+      command: >
+        helm upgrade --install argocd argo/argo-cd
+        --namespace argocd
+        --values /tmp/argocd-values.yaml
+        --wait --timeout 5m
+
+    - name: Get ArgoCD admin password
+      shell: >
+        kubectl -n argocd get secret argocd-initial-admin-secret
+        -o jsonpath="{.data.password}" | base64 -d
+      register: argocd_password
+
+    - name: Print access info
+      debug:
+        msg: |
+          ═══════════════════════════════════════════════
+          🎉 SRE STACK INSTALLED SUCCESSFULLY!
+          ═══════════════════════════════════════════════
+          
+          📊 GRAFANA:
+             URL: http://<NODE_IP>:30080/grafana
+             User: admin
+             Pass: (check prometheus-values.yaml)
+          
+          🔍 PROMETHEUS:
+             URL: http://<NODE_IP>:30080/prometheus
+          
+          🚀 ARGOCD:
+             URL: http://<NODE_IP>:30080/argocd
+             User: admin
+             Pass: {{ argocd_password.stdout }}
+          
+          📋 USEFUL COMMANDS:
+             kubectl top nodes
+             kubectl top pods -A
+             kubectl get pods -n monitoring
+             kubectl get pods -n argocd
+          ═══════════════════════════════════════════════
+
+--**--
+
+helm/values/prometheus-values.yaml :
+
+# kube-prometheus-stack values
+grafana:
+  enabled: true
+  adminPassword: "SuperSecretPassword123!"  # GANTI!
+  ingress:
+    enabled: false  # nanti bisa enable via ingress
+  persistence:
+    enabled: true
+    size: 10Gi
+  dashboardProviders:
+    dashboardproviders.yaml:
+      apiVersion: 1
+      providers:
+        - name: 'default'
+          orgId: 1
+          folder: ''
+          type: file
+          disableDeletion: false
+          editable: true
+          options:
+            path: /var/lib/grafana/dashboards/default
+  sidecar:
+    dashboards:
+      enabled: true
+      searchNamespace: ALL
+    datasources:
+      enabled: true
+
+prometheus:
+  prometheusSpec:
+    retention: 15d
+    storageSpec:
+      volumeClaimTemplate:
+        spec:
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 50Gi
+    serviceMonitorSelectorNilUsesHelmValues: false
+    podMonitorSelectorNilUsesHelmValues: false
+
+alertmanager:
+  enabled: true
+  alertmanagerSpec:
+    storage:
+      volumeClaimTemplate:
+        spec:
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 5Gi
+
+# Enable semua default ServiceMonitors
+kubeApiServer:
+  enabled: true
+kubeControllerManager:
+  enabled: true
+kubeScheduler:
+  enabled: true
+kubeProxy:
+  enabled: true
+kubeEtcd:
+  enabled: true
+kubelet:
+  enabled: true
+nodeExporter:
+  enabled: true
+
+--**--
+
+helm/values/loki-values.yaml :
+
+loki:
+  enabled: true
+  persistence:
+    enabled: true
+    size: 20Gi
+
+promtail:
+  enabled: true
+
+grafana:
+  enabled: false  # sudah ada dari kube-prometheus-stack
+  sidecar:
+    datasources:
+      enabled: true
+
+--**--
+
+helm/values/argocd-values.yaml :
+
+server:
+  extraArgs:
+    - --insecure  # disable TLS (karena di belakang ingress)
+  service:
+    type: ClusterIP
+
+configs:
+  params:
+    server.insecure: true
+
+controller:
+  metrics:
+    enabled: true
+    serviceMonitor:
+      enabled: true
+
+repoServer:
+  metrics:
+    enabled: true
+    serviceMonitor:
+      enabled: true
+
+applicationSet:
+  metrics:
+    enabled: true
+    serviceMonitor:
+      enabled: true
+
+--**--
+
+==========
+
+STEP 5: Makefile — Orchestrate Everything
+
+.PHONY: help infra-plan infra-apply infra-destroy k8s-install k8s-reset sre-install all clean
+
+SHELL := /bin/bash
+TERRAFORM_DIR := terraform
+ANSIBLE_DIR := ansible
+
+# Colors
+GREEN  := \033[0;32m
+YELLOW := \033[0;33m
+RED    := \033[0;31m
+NC     := \033[0m
+
+help: ## Show this help
+	@echo ""
+	@echo "╔═══════════════════════════════════════════════════╗"
+	@echo "║     K8s Azure Cluster Management                 ║"
+	@echo "╚═══════════════════════════════════════════════════╝"
+	@echo ""
+	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
+		awk 'BEGIN {FS = ":.*?## "}; {printf "  $(GREEN)%-20s$(NC) %s\n", $$1, $$2}'
+	@echo ""
+
+# ──────────────────────────────────────────────
+# INFRASTRUCTURE (Terraform)
+# ──────────────────────────────────────────────
+infra-init: ## Initialize Terraform
+	@echo "$(YELLOW)>>> Initializing Terraform...$(NC)"
+	cd $(TERRAFORM_DIR) && terraform init
+
+infra-plan: ## Plan infrastructure changes
+	@echo "$(YELLOW)>>> Planning infrastructure...$(NC)"
+	cd $(TERRAFORM_DIR) && terraform plan -out=tfplan
+
+infra-apply: ## Apply infrastructure (create VMs)
+	@echo "$(GREEN)>>> Creating Azure VMs...$(NC)"
+	cd $(TERRAFORM_DIR) && terraform apply tfplan
+	@echo "$(GREEN)>>> VMs created! Inventory generated.$(NC)"
+	@echo "$(YELLOW)>>> Waiting 60s for VMs to be ready...$(NC)"
+	sleep 60
+
+infra-destroy: ## Destroy all infrastructure
+	@echo "$(RED)>>> DESTROYING all infrastructure!$(NC)"
+	cd $(TERRAFORM_DIR) && terraform destroy -auto-approve
+
+infra-output: ## Show terraform outputs
+	cd $(TERRAFORM_DIR) && terraform output
+
+# ──────────────────────────────────────────────
+# KUBERNETES (Ansible)
+# ──────────────────────────────────────────────
+k8s-ping: ## Test connectivity to all nodes
+	cd $(ANSIBLE_DIR) && ansible all -m ping
+
+k8s-install: ## Install K8s cluster
+	@echo "$(GREEN)>>> Installing Kubernetes cluster...$(NC)"
+	cd $(ANSIBLE_DIR) && ansible-playbook playbooks/site.yml
+
+k8s-install-common: ## Only run common role
+	cd $(ANSIBLE_DIR) && ansible-playbook playbooks/site.yml --tags common
+
+k8s-install-master: ## Only init master
+	cd $(ANSIBLE_DIR) && ansible-playbook playbooks/site.yml --tags master
+
+k8s-install-worker: ## Only join workers
+	cd $(ANSIBLE_DIR) && ansible-playbook playbooks/site.yml --tags worker
+
+k8s-install-cni: ## Only install CNI
+	cd $(ANSIBLE_DIR) && ansible-playbook playbooks/site.yml --tags cni
+
+k8s-verify: ## Verify cluster status
+	cd $(ANSIBLE_DIR) && ansible-playbook playbooks/site.yml --tags verify
+
+k8s-reset: ## Reset cluster (WARNING: destructive!)
+	@echo "$(RED)>>> RESETTING Kubernetes cluster!$(NC)"
+	cd $(ANSIBLE_DIR) && ansible-playbook playbooks/cluster-reset.yml
+
+# ──────────────────────────────────────────────
+# SRE STACK
+# ──────────────────────────────────────────────
+sre-install: ## Install SRE stack (monitoring, logging, gitops)
+	@echo "$(GREEN)>>> Installing SRE stack...$(NC)"
+	cd $(ANSIBLE_DIR) && ansible-playbook playbooks/sre-stack.yml
+
+# ──────────────────────────────────────────────
+# HELM CHARTS
+# ──────────────────────────────────────────────
+deploy-postgres: ## Deploy PostgreSQL
+	@echo "$(GREEN)>>> Deploying PostgreSQL...$(NC)"
+	kubectl create namespace database --dry-run=client -o yaml | kubectl apply -f -
+	helm upgrade --install postgresql helm/charts/postgresql \
+		--namespace database \
+		--wait
+
+# ──────────────────────────────────────────────
+# FULL WORKFLOW
+# ──────────────────────────────────────────────
+all: infra-init infra-plan infra-apply k8s-install sre-install ## Full install (infra + k8s + sre)
+	@echo ""
+	@echo "$(GREEN)═══════════════════════════════════════════$(NC)"
+	@echo "$(GREEN)  🎉 EVERYTHING IS READY!                 $(NC)"
+	@echo "$(GREEN)═══════════════════════════════════════════$(NC)"
+	@echo ""
+	@echo "Kubeconfig: kubeconfig/admin.conf"
+	@echo "Usage: export KUBECONFIG=\$$(pwd)/kubeconfig/admin.conf"
+	@echo ""
+
+clean: k8s-reset infra-destroy ## Destroy everything
+	@echo "$(RED)>>> Everything destroyed!$(NC)"
+
+# ──────────────────────────────────────────────
+# LOCAL KUBECONFIG
+# ──────────────────────────────────────────────
+kubeconfig: ## Setup local kubeconfig
+	@mkdir -p kubeconfig
+	@echo "export KUBECONFIG=$$(pwd)/kubeconfig/admin.conf"
+	@echo "Run the command above to use kubectl locally"
+
+
+--**--
+
+🏃 JALANKAN SEMUANYA :
+
+# ═══════════════════════════════════════════════════
+# STEP-BY-STEP EXECUTION
+# ═══════════════════════════════════════════════════
+
+# 0. Prerequisites di laptop kamu:
+#    - Azure CLI (az login)
+#    - Terraform >= 1.5
+#    - Ansible >= 2.15
+#    - kubectl
+#    - helm
+
+# 1. Login Azure
+az login
+az account set --subscription "YOUR_SUBSCRIPTION_ID"
+
+# 2. Create infrastructure (Azure VMs)
+make infra-init
+make infra-plan
+make infra-apply
+
+# 3. Test koneksi
+make k8s-ping
+
+# 4. Install Kubernetes cluster
+make k8s-install
+
+# 5. Setup kubeconfig lokal
+export KUBECONFIG=$(pwd)/kubeconfig/admin.conf
+kubectl get nodes
+
+# 6. Install SRE stack
+make sre-install
+
+# 7. Deploy PostgreSQL
+make deploy-postgres
+
+# 8. Verify everything
+kubectl get nodes -o wide
+kubectl get pods -A
+kubectl top nodes
+kubectl top pods -A
+
+
+==================
+
+📊 Arsitektur Final
+
+
+┌────────────────────────────────────────────────────────────────-─┐
+│                    AZURE CLOUD (southeastasia)                   │
+│                                                                  │
+│  ┌────────────────────────────────────────────────────────────┐  │
+│  │  Virtual Network: 10.0.0.0/16                              │  │
+│  │                                                            │  │
+│  │  ┌─────────────────────┐  ┌────────────────────────────┐   │  │
+│  │  │ Master Subnet       │  │ Worker Subnet              │   │  │
+│  │  │ 10.0.1.0/24         │  │ 10.0.2.0/24                │   │  │
+│  │  │                     │  │                            │   │  │
+│  │  │ ┌─────────────────┐ │  │ ┌───────────┐ ┌──────────┐ │   │  │
+│  │  │ │  master-0       │ │  │ │ worker-0  │ │ worker-1 │ │   │  │
+│  │  │ │  ─────────────  │ │  │ │           │ │          │ │   │  │
+│  │  │ │  • API Server   │ │  │ │ • kubelet │ │ • kubelet│ │   │  │
+│  │  │ │  • etcd         │ │  │ │ • kube-   │ │ • kube-  │ │   │  │
+│  │  │ │  • scheduler    │ │  │ │   proxy   │ │   proxy  │ │   │  │
+│  │  │ │  • controller   │ │  │ │ • cilium  │ │ • cilium │ │   │  │
+│  │  │ │  • cilium       │ │  │ │           │ │          │ │   │  │
+│  │  │ │  • containerd   │ │  │ │ WORKLOADS:│ │WORKLOADS:│ │   │  │
+│  │  │ └─────────────────┘ │  │ │ PostgreSQL│ │ Grafana  │ │   │  │
+│  │  │                     │  │ │ Loki      │ │ ArgoCD   │ │   │  │
+│  │  │                     │  │ │ Prometheus│ │ Apps...  │ │   │  │
+│  │  │                     │  │ └───────────┘ └──────────┘ │   │  │
+│  │  └─────────────────────┘  └────────────────────────────┘   │  │
+│  └────────────────────────────────────────────────────────────┘  │
+│                                                                  │
+│  Stack:                                                          │
+│  ✅ K8s 1.31 (kubeadm)    ✅ Cilium CNI (eBPF)                   │
+│  ✅ containerd             ✅ Prometheus + Grafana               │
+│  ✅ Helm 3                 ✅ Loki (logging)                     │
+│  ✅ Ingress NGINX          ✅ ArgoCD (GitOps)                    │
+│  ✅ Metrics Server         ✅ Hubble (network observability)     │
+└─────────────────────────────────────────────────────────────────-┘
+
+==============
+
+
+📚 Roadmap Skill :
+
+Level 1 :
+├── ✅ kubectl basics (get, describe, logs, exec)
+├── ✅ Pod, Deployment, Service, ConfigMap, Secret
+├── ✅ Namespace management
+└── ✅ kubeadm cluster lifecycle
+
+Level 2 :
+├── ✅ Helm chart development
+├── ✅ PersistentVolume & StorageClass
+├── ✅ RBAC (Role, ClusterRole, ServiceAccount)
+├── ✅ Network Policies (Cilium)
+└── ✅ Resource Quota & LimitRange
+
+Level 3 :
+├── ✅ Prometheus alerting rules
+├── ✅ Grafana dashboard creation
+├── ✅ ArgoCD GitOps workflows
+├── ✅ HPA / VPA (autoscaling)
+├── ✅ Pod Disruption Budgets
+└── ✅ Ingress + cert-manager (TLS)
+
+Level 4 :
+├── ✅ Multi-cluster management
+├── ✅ Service Mesh (Istio/Linkerd)
+├── ✅ OPA/Gatekeeper (policy)
+├── ✅ Velero (backup/restore)
+├── ✅ Cluster upgrades (kubeadm upgrade)
+└── ✅ CKA/CKAD certification prep
+
+=============
+
+Le flux est le suivant : d'abord Terraform (pour créer la VM) → Ansible (pour installer K8s) → Helm (pour déployer les applications). C'est l'approche la plus appropriée et la plus moderne, car tout est géré en Infrastructure as Code, reproductible et soumis à un contrôle de version. Si, par la suite, il faut augmenter le nombre de workers, il suffit de modifier le paramètre `worker_count` dans Terraform, puis de relancer Ansible. 💪
+
+=============
+
+
+🏗️ ARCHITECTURE DESIGN — K8s Cluster at  Azure
+
+  « Quand on construit une maison, il faut d'abord dessiner les plans avant de commencer à couler le béton. »
+
+  
+  ┌──────────────────────────────────────────────────────────┐
+  │                    les etapes travaills                  │
+  │                                                          │
+  │   1. 📐 ARCHITECTURE DESIGN    ←  tu es la!              │
+  │      └─ Gambar, dokumen, decision log                    │
+  │                                                          │
+  │   2. 🏗️  INFRASTRUCTURE CODE   (Terraform)               │
+  │      └─ Provision VM, Network, Storage                   │
+  │                                                          │
+  │   3. ⚙️  CONFIGURATION MGMT    (Ansible)                  │
+  │      └─ Install K8s, hardening, tuning                   │
+  │                                                          │
+  │   4. 📦 APPLICATION DEPLOY     (Helm + ArgoCD)           │
+  │      └─ PostgreSQL, Redis, Apps, SRE tools               │
+  │                                                          │
+  │   5. 🔭 OBSERVABILITY          (Prometheus/Grafana/Loki) │
+  │      └─ Monitoring, Alerting, Logging                    │
+  │                                                          │
+  │   6. 📋 RUNBOOK & SOP                                    │
+  │      └─ Incident response, scaling, upgrade              │
+  └──────────────────────────────────────────────────────────┘
+
+📄 Architecture Decision Record (ADR):
+
+┌─────────────────────────────────────────────────────────────────┐
+│                ARCHITECTURE DECISION RECORD                     │
+├──────────────────┬──────────────────────────────────────────────┤
+│ Project          │ K8s Production Cluster                       │
+│ Cloud            │ Microsoft Azure                              │
+│ Region           │ Southeast Asia (Singapore)                   │
+│ Date             │ 2025                                         │
+│ Author           │ Platform Engineering Team                    │
+├──────────────────┼──────────────────────────────────────────────┤
+│ KEPUTUSAN        │ ALASAN                                       │
+├──────────────────┼──────────────────────────────────────────────┤
+│ kubeadm          │ Full control, belajar K8s internals,         │
+│ (bukan AKS)      │ portable ke cloud lain, hemat cost           │
+├──────────────────┼──────────────────────────────────────────────┤
+│ Ubuntu 22.04 LTS │ LTS support panjang, komunitas besar,        │
+│                  │ kompatibel dengan semua K8s tooling          │
+├──────────────────┼──────────────────────────────────────────────┤
+│ containerd       │ Default K8s runtime, ringan,                 │
+│ (bukan Docker)   │ Docker shim sudah deprecated                 │
+├──────────────────┼──────────────────────────────────────────────┤
+│ Cilium CNI       │ eBPF-based (modern), network policy,         │
+│ (bukan Calico)   │ built-in observability (Hubble)              │
+├──────────────────┼──────────────────────────────────────────────┤
+│ Helm 3           │ Standard package manager K8s,                │
+│                  │ templating, versioning                       │
+├──────────────────┼──────────────────────────────────────────────┤
+│ ArgoCD           │ GitOps standard, declarative,                │
+│ (bukan FluxCD)   │ UI bagus, multi-cluster ready                │
+├──────────────────┼──────────────────────────────────────────────┤
+│ Prometheus +     │ Industry standard, CNCF graduated,           │
+│ Grafana + Loki   │ full stack observability                     │
+├──────────────────┼──────────────────────────────────────────────┤
+│ Terraform        │ Multi-cloud IaC, state management,           │
+│                  │ mature ecosystem                             │
+├──────────────────┼──────────────────────────────────────────────┤
+│ Ansible          │ Agentless, SSH-based, idempotent,            │
+│                  │ bagus untuk config management                │
+└──────────────────┴──────────────────────────────────────────────┘
+
+
+
